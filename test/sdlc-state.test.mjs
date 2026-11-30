@@ -1,6 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseMetadata } from '../scripts/sdlc-state.mjs'
+import {
+  parseMetadata,
+  computeState,
+  setMigrationConfig,
+  setMigrationBatch,
+  setMigrationVerification,
+} from '../scripts/sdlc-state.mjs'
 
 const SAMPLE = `sdlc:
   project: "demo"
@@ -47,7 +53,6 @@ test('parseMetadata marks nonempty garbage invalid (zero phases parsed)', () => 
   assert.equal(parseMetadata('foo: bar\nbaz: qux\n').valid, false)
 })
 
-import { computeState } from '../scripts/sdlc-state.mjs'
 
 test('computeState: no metadata + no code = greenfield', () => {
   const s = computeState({ hasMetadata: false, metadataContent: '', hasCode: false })
@@ -1071,4 +1076,57 @@ test('CLI: plan-active sets the pointer, clarifier-round counts, loop-reset clea
   assert.deepEqual(d.json.runtime.clarifierRounds, {})
   assert.equal(d.json.runtime.activePlan, 'PLAN-001') // guidance resumes the same plan
   assert.equal(runCLI(dir, ['loop-reset', '--phase', 'nope']).json.ok, false)
+})
+
+test('migration state round-trips config, batch and verification cleanly', () => {
+  const base = 'sdlc:\n  project: "demo"\n  version: "0.1.0"\n  phases:\n    develop:\n      status: "in_progress"\n'
+  const withCfg = setMigrationConfig(base, {
+    enabled: true,
+    strategy: 'strangler-fig',
+    fromStack: 'Java 11 / Spring Boot 2.7',
+    toStack: 'Java 21 / Spring Boot 3.4',
+  })
+  const withBatch = setMigrationBatch(withCfg, {
+    id: 'BATCH-001',
+    moduleName: 'payroll-engine',
+    scopePaths: ['src/payroll/'],
+    status: 'in_progress',
+  })
+  const withVer = setMigrationVerification(withBatch, {
+    charTestsStatus: 'passed',
+    charTestsSuite: 'test/payroll/char.test.mjs',
+    buildOk: true,
+    lintOk: true,
+    testsOk: true,
+  })
+
+  const state = computeState({ hasMetadata: true, metadataContent: withVer, hasCode: true })
+  assert.equal(state.migration.enabled, true)
+  assert.equal(state.migration.batchId, 'BATCH-001')
+  assert.deepEqual(state.migration.scopePaths, ['src/payroll/'])
+  assert.equal(state.migration.charTestsStatus, 'passed')
+  assert.equal(state.migration.buildOk, true)
+  assert.equal(state.migration.lintOk, true)
+  assert.equal(state.migration.testsOk, true)
+  assert.equal(state.migration.batches.length, 1)
+})
+
+test('recordCycle resets migration verification flags when develop reopens, keeps batch + history', async () => {
+  const { recordCycle, setMigrationConfig, setMigrationBatch, setMigrationVerification, parseMigration } = await import('../scripts/sdlc-state.mjs')
+  const base = 'sdlc:\n  project: "demo"\n  phases:\n    develop:\n      status: "completed"\n    operate:\n      status: "in_progress"\n'
+  let c = setMigrationConfig(base, { strategy: 'parallel-run', fromStack: 'a', toStack: 'b' })
+  c = setMigrationBatch(c, { id: 'BATCH-001', moduleName: 'm', scopePaths: ['src/m/'] })
+  c = setMigrationVerification(c, { charTestsStatus: 'passed', buildOk: true, lintOk: true, testsOk: true })
+  const stable = parseMigration(recordCycle(c, { assessment: 'stable', nextCycle: false, date: '2026-01-01' }))
+  assert.equal(stable.buildOk, true) // nothing reopened → untouched
+  const m = parseMigration(recordCycle(c, { assessment: 'maintain', nextCycle: true, date: '2026-01-01' }))
+  assert.equal(m.enabled, true)
+  assert.equal(m.strategy, 'parallel-run')
+  assert.equal(m.fromStack, 'a')
+  assert.equal(m.toStack, 'b')
+  assert.equal(m.batchId, 'BATCH-001')
+  assert.deepEqual(m.scopePaths, ['src/m/'])
+  assert.equal(m.charTestsStatus, 'passed')
+  assert.deepEqual([m.buildOk, m.lintOk, m.testsOk], [false, false, false])
+  assert.equal(m.batches.length, 1)
 })

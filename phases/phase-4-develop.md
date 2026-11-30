@@ -81,5 +81,24 @@ message** to the user — do NOT commit or push (git stays human-gated). Then re
 lifecycle data deterministically — never hand-edit the YAML:
 `node "${CLAUDE_PLUGIN_ROOT}/scripts/sdlc-state.mjs" plan-add --id PLAN-NNN`, then `counts`
 with the totals from Requirements Sync's `REQUIREMENT_COUNTS:` line, then
-`complete --phase develop`. Develop is repeatable — a later feature starts a fresh run at
-the planner.
+`complete --phase develop`. Develop is repeatable — a later feature starts a fresh run at the planner.
+
+## Legacy migration mode (only when `state.migration.enabled` is `true`)
+
+Follow `skills/sdlc-legacy-migration/SKILL.md`: one bounded batch per Develop run. The
+standard flow above still applies; these steps are layered on top of it.
+
+1. **Scope lock (after the planner):** register the batch so the guard hook asks before any
+   source edit outside its scope (`docs/`, `test/`, `spec/` stay editable):
+   `node "${CLAUDE_PLUGIN_ROOT}/scripts/sdlc-state.mjs" migration-batch --id BATCH-NNN --module <module> --scope <src/module-path/> --status in_progress`
+2. **Characterization baseline (before any source edit):** the test author writes
+   characterization tests; run them against the **unmodified legacy code**, then record:
+   `migration-verify --char-tests passed --suite <path>`. Until then the guard asks on every
+   in-scope source edit too.
+3. **Local verification (after implementation):** run build, lint and the full suite, then
+   `migration-verify --build-ok true|false --lint-ok true|false --tests-ok true|false`.
+   A failure is a strike: `gate-log --phase develop --gate build-verify --verdict FAIL`;
+   3 strikes → `HUMAN_REVIEW_REQUIRED`.
+4. **Close the batch (after the code reviewer PASS, all three flags true):**
+   `migration-batch --id BATCH-NNN --module <module> --scope <src/module-path/> --status completed`
+   (add `--approved` when the batch touched schema, auth or financial/core logic and the human signed it off).
