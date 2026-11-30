@@ -33,6 +33,20 @@ budget.
 
 User argument (may be empty): `$ARGUMENTS`
 
+### Legacy Migration Intake (when `mode == "existing"` and task involves upgrade / re-engineering)
+
+1. Load `skills/sdlc-legacy-migration/SKILL.md` into active context for the entire run.
+2. If `state.migration.enabled` is `false`, initialize migration tracking deterministically:
+   ```bash
+   node "${CLAUDE_PLUGIN_ROOT}/scripts/sdlc-state.mjs" migration-init \
+     --strategy "<strangler-fig|in-place-upgrade|parallel-run>" \
+     --from "<source stack/version>" \
+     --to "<target stack/version>"
+   ```
+3. On resume (`state.migration.enabled == true`), display the active batch
+   (`state.migration.batchId` / `state.migration.module`), `scopePaths`, and
+   `charTestsStatus` in the status board before dispatching the next agent.
+
 ### Step 1 — Print the status board
 Render the seven phases with the board statuses: `✓` completed, `→` the first
 non-completed phase (next), `·` pending. Show `project` and `version` if present.

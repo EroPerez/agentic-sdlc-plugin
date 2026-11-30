@@ -13,8 +13,10 @@
 // stays silent (normal permission flow applies). It is defense-in-depth over the
 // prompt contract, not a wall — shell parsing here is approximate on purpose.
 
-import { dirname, join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { dirname, join, relative, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseMigration } from './sdlc-state.mjs'
 
 const STATE_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'sdlc-state.mjs')
 
@@ -146,12 +148,66 @@ export function decide(input) {
   return null
 }
 
+export function checkMigrationGuard({ state, action, targetFiles = [] }) {
+  const mig = state?.migration
+  if (!mig || !mig.enabled) return { ok: true }
+
+  if (action === 'edit-code' || action === 'advance-verify') {
+    if (!mig.batchId || !mig.scopePaths?.length) {
+      return { ok: false, reason: 'migration active without batchId or scopePaths' }
+    }
+    if (mig.charTestsStatus !== 'passed') {
+      return { ok: false, reason: `characterization tests not passed (status: ${mig.charTestsStatus})` }
+    }
+  }
+
+  if (action === 'edit-code' && targetFiles.length > 0) {
+    const outOfScope = targetFiles.filter(f =>
+      !mig.scopePaths.some(prefix => f.startsWith(prefix)) &&
+      !f.startsWith('docs/') &&
+      !f.startsWith('test/') &&
+      !f.startsWith('spec/')
+    )
+    if (outOfScope.length > 0) {
+      return { ok: false, reason: `files outside batch scope: ${outOfScope.join(', ')}` }
+    }
+  }
+
+  if (action === 'complete-batch' || action === 'advance-release') {
+    if (!mig.buildOk || !mig.lintOk || !mig.testsOk) {
+      return { ok: false, reason: 'migration verification checks must all be true before completing batch/release' }
+    }
+  }
+
+  return { ok: true }
+}
+
+const MIGRATION_EXEMPT = /^(docs|test|tests|spec)\//
+
+// Migration scope lock: only while a batch is in_progress; source edits outside
+// docs/test/spec go through checkMigrationGuard. "ask", not deny — the human can
+// approve a deliberate out-of-scope edit, and a misread never deadlocks a run.
+export function migrationDecision(input, readMeta = p => readFileSync(p, 'utf8')) {
+  if (!input || !EDIT_TOOLS.has(input.tool_name)) return null
+  const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path
+  if (typeof file !== 'string') return null
+  const cwd = input.cwd || process.cwd()
+  let migration
+  try { migration = parseMigration(readMeta(join(cwd, 'docs/requirements/sdlc-metadata.yml'))) } catch { return null }
+  const active = migration.batches.find(b => b.id === migration.batchId)
+  if (!migration.enabled || active?.status !== 'in_progress') return null
+  const rel = (isAbsolute(file) ? relative(cwd, file) : file).replace(/\\/g, '/')
+  if (rel.startsWith('..') || MIGRATION_EXEMPT.test(rel)) return null
+  const r = checkMigrationGuard({ state: { migration }, action: 'edit-code', targetFiles: [rel] })
+  return r.ok ? null : { decision: 'ask', reason: `Migration scope lock (sdlc-legacy-migration): ${r.reason}.` }
+}
+
 async function main() {
   let raw = ''
   for await (const chunk of process.stdin) raw += chunk
   let input
   try { input = JSON.parse(raw) } catch { return }
-  const d = decide(input)
+  const d = decide(input) ?? migrationDecision(input)
   if (!d) return
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {

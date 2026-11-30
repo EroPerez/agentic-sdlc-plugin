@@ -141,3 +141,23 @@ test('CLI: unparseable stdin fails open — exit 0, no output', () => {
   assert.equal(r.status, 0)
   assert.equal(r.stdout, '')
 })
+
+import { migrationDecision } from '../scripts/sdlc-guard.mjs'
+import { setMigrationConfig, setMigrationBatch, setMigrationVerification } from '../scripts/sdlc-state.mjs'
+
+test('migration scope lock: asks out of scope / before char tests, silent otherwise', () => {
+  const base = 'sdlc:\n  project: "demo"\n  phases:\n    develop:\n      status: "in_progress"\n'
+  const cfg = setMigrationConfig(base, { strategy: 'strangler-fig', fromStack: 'a', toStack: 'b' })
+  const batch = setMigrationBatch(cfg, { id: 'BATCH-001', moduleName: 'm', scopePaths: ['src/m/'] })
+  const ready = setMigrationVerification(batch, { charTestsStatus: 'passed' })
+  const edit = (file, meta) => migrationDecision({ tool_name: 'Edit', cwd: '/r', tool_input: { file_path: file } }, () => meta)
+  assert.equal(edit('/r/src/m/a.js', base), null) // migration off → silent
+  assert.equal(edit('/r/src/m/a.js', cfg), null) // no active batch → silent
+  assert.equal(edit('/r/src/m/a.js', batch).decision, 'ask') // char tests not passed
+  assert.equal(edit('/r/test/m/char.test.js', batch), null) // tests always editable
+  assert.equal(edit('/r/src/m/a.js', ready), null) // in scope
+  assert.equal(edit('/r/src/other.js', ready).decision, 'ask') // out of scope
+  const done = setMigrationBatch(ready, { id: 'BATCH-001', moduleName: 'm', scopePaths: ['src/m/'], status: 'completed' })
+  assert.equal(edit('/r/src/other.js', done), null) // batch closed → silent
+  assert.equal(migrationDecision({ tool_name: 'Edit', tool_input: { file_path: 'x' } }, () => { throw new Error('ENOENT') }), null)
+})

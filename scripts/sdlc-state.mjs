@@ -123,11 +123,25 @@ export function computeState({ hasMetadata, metadataContent, hasCode }) {
       modelProfile: 'balanced',
       runtime: emptyRuntime(),
       verifyCycle: 1,
+      migration: emptyMigration(),
     }
   }
   const md = parseMetadata(metadataContent)
   if (!md.valid) {
-    return { mode: 'resume', valid: false, project: null, version: null, board: [], phase: null, agent: null, setupComplete: false, modelProfile: 'balanced', runtime: emptyRuntime(), verifyCycle: 1 }
+    return { 
+      mode: 'resume', 
+      valid: false, 
+      project: null, 
+      version: null, 
+      board: [], 
+      phase: null, 
+      agent: null, 
+      setupComplete: false, 
+      modelProfile: 'balanced', 
+      runtime: emptyRuntime(), 
+      verifyCycle: 1,
+      migration: emptyMigration(),
+    }
   }
   const board = PHASES.map((key, i) => ({
     num: i + 1,
@@ -157,7 +171,21 @@ export function computeState({ hasMetadata, metadataContent, hasCode }) {
   const modelProfile = MODEL_PROFILES.includes(md.modelProfile) ? md.modelProfile : 'balanced'
   // Cycle 1 = the initial Verify run; each recorded verify FAIL (REWORK REQUIRED) bumps it.
   const verifyCycle = (md.runtime.gateAttempts.verify || 0) + 1
-  return { mode: 'resume', valid: true, project: md.project, version: md.version, board, phase, agent, setupComplete, modelProfile, runtime: md.runtime, verifyCycle }
+  return { 
+    mode: 'resume', 
+    valid: true, 
+    project: 
+    md.project, 
+    version: md.version, 
+    board,
+    phase, 
+    agent, 
+    setupComplete, 
+    modelProfile, 
+    runtime: md.runtime, 
+    verifyCycle,
+    migration: parseMigration(metadataContent)
+  }
 }
 
 const CODE_MANIFESTS = ['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod', 'pom.xml', 'build.gradle', 'Gemfile', 'composer.json']
@@ -570,7 +598,179 @@ export function recordCycle(content, { assessment, nextCycle, scope, reason, dat
     if (CYCLE_RESETS[assessment].includes('develop')) { rt.clarifierRounds = {}; rt.activePlan = null }
     out = writeRuntime(out, rt)
   }
+  // A cycle that reopens develop must re-verify the active migration batch: its
+  // build/lint/tests flags reset; the batch, strategy, stacks and history survive.
+  if (CYCLE_RESETS[assessment].includes('develop')) {
+    const mig = parseMigration(out)
+    if (mig.enabled) out = writeMigration(out, { ...mig, buildOk: false, lintOk: false, testsOk: false })
+  }
   return out
+}
+
+// The wizard records the migration plan through this — never via hand-edit. The migration
+// plan is a single sdlc.migration block, with a list of batches (id/module/status) and a
+// list of scope paths. The wizard reads/writes the whole block at once, so the parser is
+// simple and the writer is idempotent.
+export const MIGRATION_STRATEGIES = ['strangler-fig', 'in-place-upgrade', 'parallel-run']
+export const MIGRATION_TEST_STATUSES = ['pending', 'generated', 'passed', 'failed']
+export const MIGRATION_BATCH_STATUSES = ['in_progress', 'blocked_human', 'completed', 'rolled_back']
+
+export const emptyMigration = () => ({
+  enabled: false,
+  strategy: 'strangler-fig',
+  fromStack: null,
+  toStack: null,
+  batchId: null,
+  module: null,
+  scopePaths: [],
+  charTestsStatus: 'pending',
+  charTestsSuite: null,
+  buildOk: false,
+  lintOk: false,
+  testsOk: false,
+  humanApproved: false,
+  batches: [],
+})
+
+export function parseMigration(content) {
+  const out = emptyMigration()
+  if (typeof content !== 'string' || !content.trim()) return out
+  let inMig = false
+  let inScope = false
+  let inBatches = false
+  let curBatch = null
+
+  for (const raw of content.split('\n')) {
+    const line = raw.replace(/\t/g, '  ')
+    if (/^ {2}migration:\s*$/.test(line)) { inMig = true; inScope = false; inBatches = false; continue }
+    if (inMig && /^ {2}\S/.test(line)) { inMig = false; inScope = false; inBatches = false; curBatch = null }
+    if (!inMig) continue
+
+    if (/^ {4}scope_paths:\s*$/.test(line)) { inScope = true; inBatches = false; continue }
+    if (/^ {4}batches:\s*$/.test(line)) { inBatches = true; inScope = false; curBatch = null; continue }
+    if (/^ {4}\S/.test(line)) { inScope = false; inBatches = false; curBatch = null }
+
+    if (inScope) {
+      const m = line.match(/^\s{6}- "(.*)"\s*$/)
+      if (m) out.scopePaths.push(m[1].replace(/\\(["\\])/g, '$1'))
+      continue
+    }
+    if (inBatches) {
+      const idM = line.match(/^\s{6}- id:\s*"?([^"]*)"?\s*$/)
+      if (idM) {
+        curBatch = { id: idM[1].trim(), module: '', status: 'in_progress' }
+        out.batches.push(curBatch)
+        continue
+      }
+      if (curBatch) {
+        const modM = line.match(/^\s{8}module:\s*"?([^"]*)"?\s*$/)
+        if (modM) curBatch.module = modM[1].trim()
+        const stM = line.match(/^\s{8}status:\s*"?([^"]*)"?\s*$/)
+        if (stM) curBatch.status = stM[1].trim()
+      }
+      continue
+    }
+
+    const kv = line.match(/^ {4}([\w_]+):\s*(.+?)\s*$/)
+    if (!kv) continue
+    const [, k, rawVal] = kv
+    const v = rawVal.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1')
+    if (k === 'enabled') out.enabled = v === 'true'
+    else if (k === 'strategy' && MIGRATION_STRATEGIES.includes(v)) out.strategy = v
+    else if (k === 'from_stack') out.fromStack = v || null
+    else if (k === 'to_stack') out.toStack = v || null
+    else if (k === 'batch_id') out.batchId = v || null
+    else if (k === 'module') out.module = v || null
+    else if (k === 'char_tests_status' && MIGRATION_TEST_STATUSES.includes(v)) out.charTestsStatus = v
+    else if (k === 'char_tests_suite') out.charTestsSuite = v || null
+    else if (k === 'build_ok') out.buildOk = v === 'true'
+    else if (k === 'lint_ok') out.lintOk = v === 'true'
+    else if (k === 'tests_ok') out.testsOk = v === 'true'
+    else if (k === 'human_approved') out.humanApproved = v === 'true'
+  }
+  return out
+}
+
+function writeMigration(content, mig) {
+  const lines = stripTopBlock(content.split('\n'), 'migration')
+  const hasPayload = mig.enabled || mig.fromStack || mig.toStack || mig.batchId ||
+    mig.module || mig.scopePaths.length || mig.charTestsSuite || mig.batches.length
+  if (hasPayload) {
+    const block = [
+      `    enabled: ${mig.enabled ? 'true' : 'false'}`,
+      `    strategy: ${yamlQuote(mig.strategy)}`,
+      `    from_stack: ${yamlQuote(mig.fromStack || '')}`,
+      `    to_stack: ${yamlQuote(mig.toStack || '')}`,
+      `    batch_id: ${yamlQuote(mig.batchId || '')}`,
+      `    module: ${yamlQuote(mig.module || '')}`,
+    ]
+    if (mig.scopePaths.length) {
+      block.push('    scope_paths:')
+      for (const p of mig.scopePaths) block.push(`      - ${yamlQuote(p)}`)
+    }
+    block.push(
+      `    char_tests_status: ${yamlQuote(mig.charTestsStatus)}`,
+      `    char_tests_suite: ${yamlQuote(mig.charTestsSuite || '')}`,
+      `    build_ok: ${mig.buildOk ? 'true' : 'false'}`,
+      `    lint_ok: ${mig.lintOk ? 'true' : 'false'}`,
+      `    tests_ok: ${mig.testsOk ? 'true' : 'false'}`,
+      `    human_approved: ${mig.humanApproved ? 'true' : 'false'}`,
+    )
+    if (mig.batches.length) {
+      block.push('    batches:')
+      for (const b of mig.batches) {
+        block.push(`      - id: ${yamlQuote(b.id)}`)
+        block.push(`        module: ${yamlQuote(b.module || '')}`)
+        block.push(`        status: ${yamlQuote(b.status || 'in_progress')}`)
+      }
+    }
+    let end = lines.length
+    while (end > 0 && lines[end - 1].trim() === '') end--
+    lines.splice(end, 0, '  migration:', ...block)
+  }
+  return lines.join('\n')
+}
+
+export function setMigrationConfig(content, { enabled = true, strategy = 'strangler-fig', fromStack = '', toStack = '' }) {
+  if (!MIGRATION_STRATEGIES.includes(strategy)) return null
+  const mig = parseMigration(content)
+  mig.enabled = Boolean(enabled)
+  mig.strategy = strategy
+  mig.fromStack = fromStack
+  mig.toStack = toStack
+  return writeMigration(content, mig)
+}
+
+export function setMigrationBatch(content, { id, moduleName, scopePaths = [], status = 'in_progress', humanApproved = false }) {
+  if (!id || !MIGRATION_BATCH_STATUSES.includes(status)) return null
+  const mig = parseMigration(content)
+  mig.enabled = true
+  mig.batchId = id
+  mig.module = moduleName
+  mig.scopePaths = [...scopePaths]
+  mig.humanApproved = Boolean(humanApproved)
+  if (status === 'in_progress') {
+    mig.charTestsStatus = 'pending'
+    mig.buildOk = false
+    mig.lintOk = false
+    mig.testsOk = false
+  }
+  const idx = mig.batches.findIndex(b => b.id === id)
+  const entry = { id, module: moduleName, status }
+  if (idx === -1) mig.batches.push(entry)
+  else mig.batches[idx] = entry
+  return writeMigration(content, mig)
+}
+
+export function setMigrationVerification(content, { charTestsStatus, charTestsSuite, buildOk, lintOk, testsOk }) {
+  if (charTestsStatus && !MIGRATION_TEST_STATUSES.includes(charTestsStatus)) return null
+  const mig = parseMigration(content)
+  if (charTestsStatus) mig.charTestsStatus = charTestsStatus
+  if (charTestsSuite !== undefined) mig.charTestsSuite = charTestsSuite
+  if (typeof buildOk === 'boolean') mig.buildOk = buildOk
+  if (typeof lintOk === 'boolean') mig.lintOk = lintOk
+  if (typeof testsOk === 'boolean') mig.testsOk = testsOk
+  return writeMigration(content, mig)
 }
 
 // ── CLI entry ───────────────────────────────────────────────────
@@ -918,7 +1118,71 @@ function loopResetCmd(argv) {
   process.stdout.write(JSON.stringify({ ok: true, phase: opts.phase, strikes: 0 }, null, 2) + '\n')
 }
 
-const COMMANDS = ['detect', 'init', 'complete', 'config', 'brief', 'counts', 'plan-add', 'cycle', 'gate-log', 'plan-active', 'clarifier-round', 'loop-reset', 'reopen']
+// `migration-init --strategy S --from STACK --to STACK [--disabled]`
+function migrationInitCmd(argv) {
+  const opts = { enabled: true, strategy: 'strangler-fig', fromStack: '', toStack: '' }
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--strategy') opts.strategy = argv[++i]
+    else if (argv[i] === '--from') opts.fromStack = argv[++i]
+    else if (argv[i] === '--to') opts.toStack = argv[++i]
+    else if (argv[i] === '--disabled') opts.enabled = false
+  }
+  if (!MIGRATION_STRATEGIES.includes(opts.strategy)) {
+    return cliFail(`--strategy must be one of: ${MIGRATION_STRATEGIES.join(', ')}`)
+  }
+  const meta = readMetaOrFail()
+  if (!meta) return
+  const out = setMigrationConfig(meta.content, opts)
+  writeFileSync(meta.metaPath, out)
+  process.stdout.write(JSON.stringify({ ok: true, migration: parseMigration(out) }, null, 2) + '\n')
+}
+
+// `migration-batch --id BATCH-NNN --module M [--scope S]... [--status STATUS] [--approved]`
+function migrationBatchCmd(argv) {
+  const opts = { scopePaths: [], status: 'in_progress', humanApproved: false }
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--id') opts.id = argv[++i]
+    else if (argv[i] === '--module') opts.moduleName = argv[++i]
+    else if (argv[i] === '--scope') opts.scopePaths.push(argv[++i])
+    else if (argv[i] === '--status') opts.status = argv[++i]
+    else if (argv[i] === '--approved') opts.humanApproved = true
+  }
+  if (!opts.id || !/^[A-Za-z0-9._-]+$/.test(opts.id)) {
+    return cliFail('--id must be a batch id like BATCH-001')
+  }
+  if (!opts.moduleName) return cliFail('--module is required')
+  if (!MIGRATION_BATCH_STATUSES.includes(opts.status)) {
+    return cliFail(`--status must be one of: ${MIGRATION_BATCH_STATUSES.join(', ')}`)
+  }
+  const meta = readMetaOrFail()
+  if (!meta) return
+  const out = setMigrationBatch(meta.content, opts)
+  writeFileSync(meta.metaPath, out)
+  process.stdout.write(JSON.stringify({ ok: true, migration: parseMigration(out) }, null, 2) + '\n')
+}
+
+// `migration-verify [--char-tests STATUS] [--suite SUITE] [--build-ok true|false] [--lint-ok true|false] [--tests-ok true|false]`
+function migrationVerifyCmd(argv) {
+  const opts = {}
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--char-tests') opts.charTestsStatus = argv[++i]
+    else if (argv[i] === '--suite') opts.charTestsSuite = argv[++i]
+    else if (argv[i] === '--build-ok') opts.buildOk = argv[++i] === 'true'
+    else if (argv[i] === '--lint-ok') opts.lintOk = argv[++i] === 'true'
+    else if (argv[i] === '--tests-ok') opts.testsOk = argv[++i] === 'true'
+  }
+  if (opts.charTestsStatus && !MIGRATION_TEST_STATUSES.includes(opts.charTestsStatus)) {
+    return cliFail(`--char-tests must be one of: ${MIGRATION_TEST_STATUSES.join(', ')}`)
+  }
+  const meta = readMetaOrFail()
+  if (!meta) return
+  const out = setMigrationVerification(meta.content, opts)
+  writeFileSync(meta.metaPath, out)
+  process.stdout.write(JSON.stringify({ ok: true, migration: parseMigration(out) }, null, 2) + '\n')
+}
+
+// ── CLI dispatch ───────────────────────────────────────────────
+const COMMANDS = ['detect', 'init', 'complete', 'config', 'brief', 'counts', 'plan-add', 'cycle', 'gate-log', 'plan-active', 'clarifier-round', 'loop-reset', 'reopen', 'migration-init', 'migration-batch', 'migration-verify']
 
 function main() {
   const cmd = process.argv[2]
@@ -936,6 +1200,9 @@ function main() {
   else if (cmd === 'clarifier-round') clarifierRoundCmd(rest)
   else if (cmd === 'loop-reset') loopResetCmd(rest)
   else if (cmd === 'reopen') reopenCmd(rest)
+  else if (cmd === 'migration-init') migrationInitCmd(rest)
+  else if (cmd === 'migration-batch') migrationBatchCmd(rest)
+  else if (cmd === 'migration-verify') migrationVerifyCmd(rest)
   else cliFail(`unknown command '${cmd}' — expected one of: ${COMMANDS.join(', ')}`)
 }
 
