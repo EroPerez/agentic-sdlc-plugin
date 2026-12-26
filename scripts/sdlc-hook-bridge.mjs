@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Native host hook bridge: Claude policy core -> Codex, Copilot and Cursor decisions.
 // No automatic approval tokens. Hosts without an enforceable "ask" fail closed.
-import { resolve } from 'node:path'
+import { existsSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { decide } from './sdlc-guard.mjs'
 
@@ -44,6 +45,22 @@ export function evaluateHook(host, event) {
   return { ...normalized, decision }
 }
 
+function isSdlcProject(directory) {
+  for (let current = resolve(directory); ; current = dirname(current)) {
+    if (existsSync(join(current, 'docs/requirements/sdlc-metadata.yml'))) return true
+    if (dirname(current) === current) return false
+  }
+}
+
+// A user-wide install sees every repository: ask for publication approval only in SDLC
+// projects. Direct metadata writes stay denied everywhere.
+export function globalScopeDecision(decision, event) {
+  if (decision?.decision !== 'ask') return decision
+  const given = [event?.cwd, ...(Array.isArray(event?.workspace_roots) ? event.workspace_roots : [])]
+    .filter(dir => typeof dir === 'string' && dir)
+  return (given.length ? given : [process.cwd()]).some(isSdlcProject) ? decision : null
+}
+
 export function renderHook(host, decision) {
   if (!decision) return null
   if (host === 'codex') {
@@ -77,7 +94,10 @@ async function main() {
     text += chunk
     if (text.length > 2 * 1024 * 1024) throw new Error('Hook input exceeds 2 MiB')
   }
-  const result = evaluateAndRender(host, JSON.parse(text))
+  const event = JSON.parse(text)
+  let { decision } = evaluateHook(host, event)
+  if (process.argv.includes('--global')) decision = globalScopeDecision(decision, event)
+  const result = renderHook(host, decision)
   if (result) process.stdout.write(JSON.stringify(result) + '\n')
 }
 

@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Portable adapters for the shared Agentic SDLC playbooks. Node.js 18+; no dependencies.
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { nativeEntrypoints } from './sdlc-hosts.mjs'
 import { generatedRoleEntrypoints } from './sdlc-roles.mjs'
 import { hookEntrypoints } from './sdlc-hook-entries.mjs'
+import { GLOBAL_PLATFORMS, globalEntrypoints, hookState, hostDirs, isHookFile, mergeHooks } from './sdlc-global.mjs'
 
 export const PLATFORMS = ['codex', 'opencode', 'copilot', 'claude', 'cursor']
 const SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -16,20 +18,33 @@ const ASSETS = ['agents', 'commands', 'phases', 'references', 'scripts/sdlc-stat
   'scripts/sdlc-hook-entries.mjs', 'skills', 'templates']
 const DEST = '.agentic-sdlc'
 
-export function parseArgs(argv) {
-  let target = process.cwd()
-  let platforms = PLATFORMS
+export function parseArgs(argv, env = process.env) {
+  let target
+  let platforms
+  let scope = 'project'
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--target' && argv[i + 1]) target = argv[++i]
-    else if (arg === '--platforms' && argv[i + 1]) {
+    else if (arg === '--scope' && argv[i + 1]) {
+      scope = argv[++i]
+      if (!['project', 'global'].includes(scope)) throw new Error('Invalid scope. Choose project or global')
+    } else if (arg === '--platforms' && argv[i + 1]) {
       platforms = argv[++i].split(',').map(s => s.trim())
       if (!platforms.length || platforms.some(p => !PLATFORMS.includes(p)) || new Set(platforms).size !== platforms.length) {
         throw new Error(`Invalid platforms. Choose unique values from: ${PLATFORMS.join(', ')}`)
       }
     } else throw new Error(`Unknown or incomplete argument: ${arg}`)
   }
-  return { target: resolve(target), platforms }
+  if (scope === 'project') return { target: resolve(target ?? process.cwd()), platforms: platforms ?? PLATFORMS }
+  // --target stands in for the home directory, so environment overrides do not apply to it.
+  const home = resolve(target ?? homedir())
+  return { scope, target: home, platforms: platforms ?? GLOBAL_PLATFORMS, dirs: hostDirs(target ? {} : env, home) }
+}
+
+// Compare an installed file with its planned content: managed | absent | modified.
+export function fileState(path, actual, content, scope) {
+  if (scope === 'global' && isHookFile(path)) return hookState(actual, content)
+  return actual.equals(Buffer.from(content)) ? 'managed' : 'modified'
 }
 
 const shared = `# Agentic SDLC — shared orchestrator contract
@@ -100,9 +115,9 @@ function collectFiles(base, prefix = '') {
   return files
 }
 
-export function plannedFiles(platforms, source = SOURCE, { allowMissingAssets = false } = {}) {
+export function plannedFiles(platforms, source = SOURCE, { allowMissingAssets = false, scope, target, dirs } = {}) {
   source = resolve(source)
-  const planned = new Map(entrypoints(platforms))
+  let planned = new Map(entrypoints(platforms))
   for (const [path, content] of nativeEntrypoints(platforms, source)) {
     if (planned.has(path)) throw new Error(`Duplicate generated entrypoint: ${path}`)
     planned.set(path, content)
@@ -115,6 +130,7 @@ export function plannedFiles(platforms, source = SOURCE, { allowMissingAssets = 
     if (planned.has(path)) throw new Error(`Duplicate generated entrypoint: ${path}`)
     planned.set(path, content)
   }
+  if (scope === 'global') planned = globalEntrypoints(platforms, planned, { target, dirs })
   for (const asset of ASSETS) {
     const sourcePath = join(source, asset)
     if (!existsSync(sourcePath)) {
@@ -129,12 +145,12 @@ export function plannedFiles(platforms, source = SOURCE, { allowMissingAssets = 
   return planned
 }
 
-export function install({ target, platforms }, source = SOURCE) {
+export function install({ target, platforms, scope, dirs }, source = SOURCE) {
   target = resolve(target)
   source = resolve(source)
   if (target === source || target.startsWith(source + sep)) throw new Error('Target cannot be inside installer source')
   if (!existsSync(target) || !lstatSync(target).isDirectory()) throw new Error(`Project directory does not exist: ${target}`)
-  const planned = plannedFiles(platforms, source)
+  const planned = plannedFiles(platforms, source, { scope, target, dirs })
   // Preflight every destination before modifying anything: no collisions or symlink traversal.
   const changes = []
   for (const [path, content] of planned) {
@@ -142,12 +158,21 @@ export function install({ target, platforms }, source = SOURCE) {
     ensureSafeParents(target, dest)
     if (existsSync(dest)) {
       if (!lstatSync(dest).isFile()) throw new Error(`Existing non-file destination: ${dest}`)
-      if (!readFileSync(dest).equals(Buffer.from(content))) throw new Error(`Refusing to overwrite modified file: ${dest}`)
+      const actual = readFileSync(dest)
+      const state = fileState(path, actual, content, scope)
+      if (state === 'modified') throw new Error(`Refusing to overwrite modified file: ${dest}`)
+      // Only a user-wide hooks.json can be 'absent': add our entries next to theirs.
+      if (state === 'absent') changes.push([dest, mergeHooks(actual, content), statSync(dest).mode])
     } else changes.push([dest, content])
   }
-  for (const [dest, content] of changes) {
+  for (const [dest, content, mode] of changes) {
     mkdirSync(dirname(dest), { recursive: true })
-    writeFileSync(dest, content, { flag: 'wx' })
+    if (mode === undefined) writeFileSync(dest, content, { flag: 'wx' })
+    else {
+      const staged = `${dest}.sdlc-${process.pid}`
+      writeFileSync(staged, content, { flag: 'wx', mode })
+      renameSync(staged, dest)
+    }
   }
   return { target, platforms, written: changes.length, existing: planned.size - changes.length }
 }

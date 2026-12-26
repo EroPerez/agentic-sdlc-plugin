@@ -9,6 +9,7 @@ Agentic SDLC is a **seven-phase software development lifecycle** for Claude Code
 1. [Prerequisites](#prerequisites)
 2. [Choose an installation method](#choose-an-installation-method)
 3. [Portable installation for five agents](#portable-installation-for-five-agents)
+   - [Global (user-wide) installation](#global-user-wide-installation)
 4. [Native Claude Code plugin](#native-claude-code-plugin)
 5. [First run and example workflow](#first-run-and-example-workflow)
 6. [The seven phases](#the-seven-phases)
@@ -107,6 +108,30 @@ The doctor reports **ready: true** when all expected files match. Use precisely 
 | **Cursor** | .cursor/rules/agentic-sdlc.mdc | Explicitly attach/apply the agentic-sdlc rule and ask it to start |
 
 **Reload or restart** the agent after installing. Cursor's rule is opt-in, not always active. Skills, custom commands and permissions vary by client version. If slash commands are not recognized, explicitly instruct the agent to read **.agentic-sdlc/commands/sdlc.md** and run the state detector first.
+
+## Global (user-wide) installation
+
+Install once for your user instead of once per project. Codex, OpenCode, GitHub Copilot CLI and Cursor are supported; Claude Code is installed globally as a [native plugin](#native-claude-code-plugin) with `--scope user` (the default).
+
+~~~bash
+node scripts/sdlc-install.mjs --scope global --platforms codex,opencode
+~~~
+
+Omit `--platforms` for all four. `sdlc-doctor.mjs`, `sdlc-uninstall.mjs` and `sdlc-upgrade.mjs` accept the same `--scope global`.
+
+| Agent | Destination (under your home directory) |
+|---|---|
+| Shared engine | `.agentic-sdlc/` |
+| Codex | `.agents/skills/agentic-sdlc/`, `.codex/agents/`, `.codex/hooks.json` |
+| OpenCode | `.config/opencode/{commands,agents,plugins}/` |
+| Copilot CLI | `.agents/skills/agentic-sdlc/`, `.copilot/agents/`, `.copilot/hooks/` |
+| Cursor | `.cursor/skills/agentic-sdlc/`, `.cursor/agents/`, `.cursor/hooks.json` |
+
+- `CODEX_HOME`, `COPILOT_HOME` and `XDG_CONFIG_HOME` are honored when they point inside your home directory. `--target DIR` replaces the home directory and ignores them.
+- An existing `hooks.json` keeps your entries: the installer adds its own and uninstall removes only those.
+- Lifecycle evidence still lives in each project. Commit, tag, push and publish are gated only in projects that have `docs/requirements/sdlc-metadata.yml`; direct edits of that file are denied everywhere.
+- Do not combine global and project installations of the same host: both sets of hooks would run.
+- The layout is covered by tests, but loading it inside each client has not been verified. Check the hooks in your client before relying on them.
 
 ## Native Claude Code plugin
 
