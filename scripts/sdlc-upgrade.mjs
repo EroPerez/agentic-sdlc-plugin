@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Deterministic safe upgrade between two checked-out distribution versions.
 // Neither source directory nor project-owned lifecycle evidence is mutated.
-import { existsSync, lstatSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, unlinkSync, rmSync, renameSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, unlinkSync, rmSync, renameSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, relative, resolve, sep, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomBytes } from 'node:crypto'
-import { parseArgs, plannedFiles } from './sdlc-install.mjs'
+import { fileState, parseArgs, plannedFiles } from './sdlc-install.mjs'
+import { isHookFile, mergeHooks, stripHooks } from './sdlc-global.mjs'
 
 const NEW_SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const hash = value => createHash('sha256').update(value).digest('hex')
@@ -35,7 +36,12 @@ function requiredDirectory(path, label) {
   }
 }
 
-export function planUpgrade({ target, platforms, fromSource }, toSource = NEW_SOURCE) {
+export function planUpgrade(options, toSource = NEW_SOURCE) {
+  return prepare(options, toSource).plan
+}
+
+// The plan plus, per changed path, the bytes seen on disk and the bytes to write.
+function prepare({ target, platforms, scope, dirs, fromSource }, toSource) {
   const project = resolve(target)
   const previous = resolve(fromSource)
   const next = resolve(toSource)
@@ -46,8 +52,11 @@ export function planUpgrade({ target, platforms, fromSource }, toSource = NEW_SO
       project.startsWith(previous + sep) || project.startsWith(next + sep)) {
     throw new Error('Source directories must be distinct from the target and each other')
   }
-  const oldFiles = plannedFiles(platforms, previous, { allowMissingAssets: true })
-  const newFiles = plannedFiles(platforms, next)
+  const options = { scope, target: project, dirs }
+  const oldFiles = plannedFiles(platforms, previous, { ...options, allowMissingAssets: true })
+  const newFiles = plannedFiles(platforms, next, options)
+  const seen = new Map()
+  const wanted = new Map()
   const paths = [...new Set([...oldFiles.keys(), ...newFiles.keys()])].sort()
   const changes = []
   const blocked = []
@@ -74,29 +83,42 @@ export function planUpgrade({ target, platforms, fromSource }, toSource = NEW_SO
       continue
     }
     const actual = readFileSync(dest)
+    // A user-wide hooks.json is shared with the user: only our entries are managed.
+    const merged = scope === 'global' && isHookFile(path)
+    const matches = content => content !== undefined && fileState(path, actual, content, scope) === 'managed'
+    let output
     if (before === undefined) {
-      blocked.push({ path, reason: 'unmanaged-file-collision' })
-    } else if (!actual.equals(Buffer.from(before))) {
+      if (!merged || fileState(path, actual, after, scope) !== 'absent') {
+        blocked.push({ path, reason: 'unmanaged-file-collision' })
+        continue
+      }
+      output = mergeHooks(actual, after)
+    } else if (!matches(before)) {
       blocked.push({ path, reason: 'modified-file' })
+      continue
     } else if (after === undefined) {
-      changes.push({ path, action: 'remove', beforeSha256: hash(before) })
-    } else if (actual.equals(Buffer.from(after))) {
+      output = merged ? stripHooks(actual) : null
+    } else if (matches(after)) {
       unchanged.push(path)
-    } else {
-      changes.push({ path, action: 'replace', beforeSha256: hash(before), afterSha256: hash(after) })
-    }
+      continue
+    } else output = merged ? mergeHooks(actual, after) : after
+    const action = output === null ? 'remove' : 'replace'
+    seen.set(path, actual)
+    wanted.set(path, output)
+    changes.push({ path, action, beforeSha256: hash(actual), ...(output === null ? {} : { afterSha256: hash(output) }) })
   }
   return {
-    ready: blocked.length === 0, target: project, platforms: [...platforms],
-    previousSource: previous, newSource: next, changes, blocked, unchanged: unchanged.length
+    plan: {
+      ready: blocked.length === 0, target: project, platforms: [...platforms],
+      previousSource: previous, newSource: next, changes, blocked, unchanged: unchanged.length
+    },
+    seen, wanted, newFiles
   }
 }
 
 export function upgrade(options, toSource = NEW_SOURCE) {
-  const plan = planUpgrade(options, toSource)
+  const { plan, seen, wanted, newFiles } = prepare(options, toSource)
   if (!options.apply || !plan.ready) return { ...plan, applied: false }
-  const oldFiles = plannedFiles(options.platforms, options.fromSource, { allowMissingAssets: true })
-  const newFiles = plannedFiles(options.platforms, toSource)
   // All preflight checks must pass before any write. Save original bytes for rollback.
   const snapshots = new Map()
   for (const { path, action } of plan.changes) {
@@ -104,11 +126,10 @@ export function upgrade(options, toSource = NEW_SOURCE) {
     if (action === 'add') {
       if (existsSync(dest)) throw new Error('Destination changed during upgrade: ' + path)
     } else {
-      if (!existsSync(dest) || !lstatSync(dest).isFile() ||
-          !readFileSync(dest).equals(Buffer.from(oldFiles.get(path)))) {
+      if (!existsSync(dest) || !lstatSync(dest).isFile() || !readFileSync(dest).equals(seen.get(path))) {
         throw new Error('Destination changed during upgrade: ' + path)
       }
-      snapshots.set(path, readFileSync(dest))
+      snapshots.set(path, seen.get(path))
     }
   }
   const backup = mkdtempSync(join(tmpdir(), 'agentic-sdlc-upgrade-'))
@@ -136,7 +157,9 @@ export function upgrade(options, toSource = NEW_SOURCE) {
         // A failed write cannot truncate the previously installed file.
         const staged = join(dirname(dest), '.sdlc-update-' + randomBytes(12).toString('hex'))
         try {
-          writeFileSync(staged, Buffer.from(newFiles.get(path)), { flag: 'wx', mode: 0o600 })
+          const content = action === 'add' ? newFiles.get(path) : wanted.get(path)
+          const mode = action !== 'add' && isHookFile(path) ? statSync(dest).mode : 0o600
+          writeFileSync(staged, Buffer.from(content), { flag: 'wx', mode })
           if (action === 'add' && existsSync(dest)) throw new Error('Destination changed during upgrade: ' + path)
           renameSync(staged, dest)
         } finally {

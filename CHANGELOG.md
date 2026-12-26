@@ -10,6 +10,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Global installation** (`sdlc-install.mjs --scope global`) for Codex, OpenCode, Copilot CLI
+  and Cursor: user-level directories, absolute engine paths, and merging into an existing
+  `hooks.json`. Doctor, upgrade and uninstall accept the same scope. User-wide hooks gate
+  publication only in projects with SDLC metadata.
+
 ## [0.4.1] — 2026-08-15
 
 ### Changed

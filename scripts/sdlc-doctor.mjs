@@ -3,16 +3,16 @@
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseArgs, plannedFiles } from './sdlc-install.mjs'
+import { fileState, parseArgs, plannedFiles } from './sdlc-install.mjs'
 
 const SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-export function diagnose({ target, platforms }, source = SOURCE) {
+export function diagnose({ target, platforms, scope, dirs }, source = SOURCE) {
   const root = resolve(target)
   if (!existsSync(root) || !lstatSync(root).isDirectory() || lstatSync(root).isSymbolicLink()) {
     throw new Error('Target must be an existing non-symlink directory')
   }
-  const expected = plannedFiles(platforms, source)
+  const expected = plannedFiles(platforms, source, { scope, target: root, dirs })
   const issues = []
   let verified = 0
   for (const [path, content] of expected) {
@@ -27,8 +27,9 @@ export function diagnose({ target, platforms }, source = SOURCE) {
     if (unsafe) { issues.push({ path, status: 'unsafe-path' }); continue }
     if (!existsSync(dest)) { issues.push({ path, status: 'missing' }); continue }
     if (!lstatSync(dest).isFile()) { issues.push({ path, status: 'not-file' }); continue }
-    if (!readFileSync(dest).equals(Buffer.from(content))) {
-      issues.push({ path, status: 'modified' })
+    const state = fileState(path, readFileSync(dest), content, scope)
+    if (state !== 'managed') {
+      issues.push({ path, status: state === 'absent' ? 'missing' : 'modified' })
       continue
     }
     verified++
